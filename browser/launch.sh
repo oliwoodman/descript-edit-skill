@@ -12,6 +12,14 @@ if curl -s http://127.0.0.1:9333/json/version >/dev/null; then
   # frames then read stale). Each chat then names its project with DESCRIPT_PROJECT=<project id>.
   ID=$(echo "$URL" | sed -E 's|https://web.descript.com/([0-9a-f-]+).*|\1|')
   if curl -s http://127.0.0.1:9333/json/list | grep -q "$ID"; then echo "already open: $ID"; exit 0; fi
+  # With every window of this Chrome closed nothing can attach to it ("Browser context management is not supported"),
+  # so the project is handed to the running Chrome directly, which opens it in a window of its own.
+  if ! curl -s http://127.0.0.1:9333/json/list | grep -q '"type": "page"'; then
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --user-data-dir="$HOME/.cache/descript-chrome" \
+      --new-window "$URL" >/dev/null 2>&1 &
+    for i in $(seq 1 15); do curl -s http://127.0.0.1:9333/json/list | grep -q "$ID" && { echo "opened in the running Chrome"; exit 0; }; sleep 1; done
+    echo "Chrome is running on port 9333 but would not open the project; quit that Chrome window and run this again"; exit 1
+  fi
   node --input-type=module -e "
     import { chromium } from 'playwright';
     const b = await chromium.connectOverCDP('http://127.0.0.1:9333');

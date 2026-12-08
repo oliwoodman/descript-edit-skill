@@ -3,6 +3,7 @@
 // Usage: node descript.mjs <command> [args]   (commands listed at the bottom)
 import { scriptRows, tok, lcs, wordDiff, planCuts, draftRows } from './plan.mjs';
 import { chromium } from 'playwright';
+import { execFileSync } from 'node:child_process';
 
 const b = await chromium.connectOverCDP('http://127.0.0.1:9333');
 // Two chats can each finish a reel in its own window of this Chrome. DESCRIPT_PROJECT (the project id from the
@@ -17,6 +18,17 @@ if (!p) {
 }
 const wait = ms => p.waitForTimeout(ms);
 const [cmd, ...args] = process.argv.slice(2);
+// the project's frame width; every position below is written for a 2160 by 3840 frame and scaled by F, so a project that
+// came in at 1080 by 1920 runs with DESCRIPT_FRAME_W=1080 in front (Liv's IMG_6048, 13 Nov 2026, where the 2160 zoom keys
+// left the video at twice its size, centred on the frame's corner)
+const FW = +(process.env.DESCRIPT_FRAME_W || 2160), F = FW / 2160, s = n => Math.round(n * F);
+// the zooms' widths are the Script's, which is the frame's width for footage shot to the frame; a landscape take filled
+// into a portrait frame runs wider than it (6827 for 3840 by 2160 filled to 2160 by 3840, the homepage film's reel,
+// 24 Nov 2026), so DESCRIPT_SCRIPT_W scales the zoom widths alone while every position stays on the frame
+const SW = +(process.env.DESCRIPT_SCRIPT_W || FW), zw = n => Math.round(n * SW / 2160);
+// and a take whose subject sits off the middle of the crop has the Script moved sideways to centre them, so the zoom keys
+// hold that centre with DESCRIPT_SCRIPT_X rather than snapping the picture back to the frame's middle (the same reel)
+const SX = +(process.env.DESCRIPT_SCRIPT_X || 0) || null;
 await p.evaluate(() => { for (const el of [document.scrollingElement, document.body, document.documentElement]) if (el && el.scrollTop) el.scrollTop = 0; });
 // never work on a playing timeline: positions and frames drift while it plays
 if ((await p.locator('[data-testid="play-button"]').getAttribute('aria-label').catch(() => null)) === 'Pause') { await p.click('[data-testid="play-button"]'); await p.waitForTimeout(500); }
@@ -39,13 +51,22 @@ async function ruler() {
       const t = n.textContent.trim();
       // tick labels are m:ss, m:ss.s or, zoomed right in on a short video, m:ss.ss; the playhead's own tag (00:33) sits on
       // the ruler too and is skipped
-      if (!/^\d:\d\d(\.\d{1,2})?$/.test(t)) continue;
+      if (!/^\d{1,2}:\d\d(\.\d{1,2})?$/.test(t)) continue;
       const r = n.parentElement.getBoundingClientRect();
       if (tl && r.y > tl.y + 15 && r.y < tl.y + 60 && r.x < 1230) out.push([t.split(':').reduce((a, x) => a * 60 + +x, 0), r.x + r.width / 2, r.y + r.height / 2]);
     }
     out.sort((a, c) => a[0] - c[0]);
     if (out.length < 2) return null;
-    const [a, c] = [out[0], out[out.length - 1]];
+    // the playhead's tag can pass the test above ("00:16" with the playhead at 16.8 reads as a tick for 16.0), and as the
+    // first tick it put every word on that screen up to 0.46s early (326, 13 Nov 2026). So the scale is the median slope
+    // of neighbouring ticks, the origin the median of what each tick says, and a tick more than 3 pixels off both is dropped
+    const med = v => { const q = [...v].sort((a, c) => a - c); return q.length % 2 ? q[(q.length - 1) / 2] : (q[q.length / 2 - 1] + q[q.length / 2]) / 2; };
+    const slopes = []; for (let i = 1; i < out.length; i++) if (out[i][0] > out[i - 1][0]) slopes.push((out[i][1] - out[i - 1][1]) / (out[i][0] - out[i - 1][0]));
+    if (!slopes.length) return null;
+    const pps0 = med(slopes), x00 = med(out.map(o => o[1] - o[0] * pps0));
+    const ok = out.filter(o => Math.abs(o[1] - (x00 + o[0] * pps0)) <= 3);
+    if (ok.length < 2) return null;
+    const [a, c] = [ok[0], ok[ok.length - 1]];
     const pps = (c[1] - a[1]) / (c[0] - a[0]);
     return { pps, x0: a[1] - a[0] * pps, y: a[2], last: c[0] };
   });
@@ -53,7 +74,14 @@ async function ruler() {
 // a wheel over the side panel at its end scrolls the whole page, which throws every later click out; put it back
 async function unscrollPage() { await p.evaluate(() => { for (const el of [document.scrollingElement, document.body, document.documentElement]) if (el && el.scrollTop) el.scrollTop = 0; }); }
 async function zoom(dir, n) { await unscrollPage(); for (let i = 0; i < n; i++) { await p.getByRole('button', { name: dir === 'in' ? 'Zoom In' : 'Zoom Out' }).click(); await wait(250); } }
-async function toStart() { const r = await ruler(); await p.mouse.move(600, r ? r.y + 60 : 700); await p.mouse.wheel(-100000, 0); await wait(400); }
+// one wheel does not reach 0:00 from deep in a long video zoomed in (a 30 minute talk at 150 pixels a second is 270,000
+// pixels wide, and shortgaps started at 9:54), so it wheels until 0:00 is on screen
+async function toStart() {
+  for (let i = 0; i < 20; i++) {
+    const r = await ruler(); await p.mouse.move(600, r ? r.y + 60 : 700); await p.mouse.wheel(-100000, 0); await wait(400);
+    const q = await ruler(); if (q && q.x0 > 0) break;
+  }
+}
 // zoom out until the whole composition is on screen, then scroll to 0
 async function fit() {
   const total = (await timecode()).total.split(':').reduce((a, x) => a * 60 + +x, 0);
@@ -70,8 +98,11 @@ async function clips() {
   // Descript marked a clip timeline-clip-<id> until 9 Oct 2026, then timeline-clip with the id in data-tau-id; both are read
   return p.evaluate(() => [...document.querySelectorAll('[data-testid^="timeline-clip"]')].map(e => { const r = e.getBoundingClientRect(); return { id: e.getAttribute('data-tau-id') || e.getAttribute('data-testid').replace('timeline-clip-', ''), x: +r.x.toFixed(1), w: +r.width.toFixed(1), y: Math.round(r.y), name: e.textContent.trim().slice(0, 30) }; }));
 }
+// a video over about ten minutes draws its word bar only near the view and fills the rest with placeholder chips
+// reading "9m17.25s", which parseFloat took as a 9 second gap and --delete would have cut (part 7, 3 Nov 2026), so a chip
+// in minutes is never a gap
 async function gaps() {
-  return p.evaluate(() => [...document.querySelectorAll('.Wordbar__FullGap')].map(e => { const r = e.getBoundingClientRect(); return { s: parseFloat(e.querySelector('.Wordbar__FullGap__TimeIndicator')?.textContent), x: r.x + r.width / 2, y: r.y + r.height / 2 }; }));
+  return p.evaluate(() => [...document.querySelectorAll('.Wordbar__FullGap')].filter(e => !/m/.test(e.querySelector('.Wordbar__FullGap__TimeIndicator')?.textContent || '')).map(e => { const r = e.getBoundingClientRect(); return { s: parseFloat(e.querySelector('.Wordbar__FullGap__TimeIndicator')?.textContent), x: r.x + r.width / 2, y: r.y + r.height / 2 }; }));
 }
 async function panel(name) {
   // the rail button carries data-selected="true" while its panel is open; clicking an open one closes it
@@ -155,7 +186,11 @@ function zoomKeyframeY() {
 async function focus(sec) {
   await fit(); await zoom('in', 4); await toStart(); let r = await ruler();
   await p.mouse.move(600, r.y + 60); await p.mouse.wheel(Math.max(0, r.x0 + sec * r.pps - 600), 0); await wait(700);
-  return ruler();
+  // under load the timeline is still scrolling when the ruler is read, and a click then lands 0.1s off and takes the
+  // next diamond (IMG_6003, 8 Nov 2026), so wait for two readings that agree
+  r = await ruler();
+  for (let i = 0; i < 10; i++) { await wait(300); const n = await ruler(); if (n && r && Math.abs(n.x0 - r.x0) < 0.5) return n; r = n; }
+  return r;
 }
 // select a layer by its name in the Scene's Layers list (Script, Bold: Two words, the cover line's text)
 // alt: a pattern the selected title may match instead, for a layer Descript names after its source file
@@ -164,8 +199,9 @@ async function selectLayer(name, alt) {
   await panel('Properties');
   if (ok(await selectedTitle())) return;
   await p.keyboard.press('Escape'); await wait(200);
-  // the preview pane's background, left of the video, clears the selection to the Scene
-  const c = await p.evaluate(() => { const c = [...document.querySelectorAll('canvas')].map(c => c.getBoundingClientRect()).filter(r => r.width > 100 && r.x > 700 && r.y < 600).sort((a, z) => z.width * z.height - a.width * a.height)[0]; return { x: 728, y: c.y + c.height / 2 }; });
+  // the preview pane's right margin clears the selection to the Scene; its left side did until a portrait copy of a
+  // landscape take, where the video filled to height runs wider than the frame and a click there selects it (24 Nov 2026)
+  const c = await p.evaluate(() => { const c = [...document.querySelectorAll('canvas')].map(c => c.getBoundingClientRect()).filter(r => r.width > 100 && r.x > 700 && r.y < 600).sort((a, z) => z.width * z.height - a.width * a.height)[0]; return { x: 1216, y: c.y + c.height / 2 }; });
   await p.mouse.click(c.x, c.y); await wait(500);
   const lh = await heading('Layers');
   const sy = await p.evaluate(([y, n]) => { const e = [...document.querySelectorAll('div,span')].find(e => e.children.length === 0 && e.textContent.trim().startsWith(n) && e.getBoundingClientRect().x > 1235 && e.getBoundingClientRect().y > y); if (!e) return null; e.scrollIntoView({ block: 'center' }); for (const el of [document.scrollingElement, document.body, document.documentElement]) if (el) el.scrollTop = 0; const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }, [lh.y, name]);
@@ -224,9 +260,14 @@ const addZoom = async (from, to, easing, clear) => {
     await p.getByRole('menuitem', { name: 'Zoom and pan' }).first().click(); await wait(1500);
     await p.getByRole('button', { name: 'Animation settings' }).last().click(); await wait(900);
     await timeField('End', to); await timeField('Start', from); await timeField('End', to);
+    // Descript remembers the last easing picked, so a second zoom in one run can open already on None and show no
+    // "Natural" to click (IMG_6088, 20 Nov 2026, punch stopped half made); the read-back below shows what it holds
     if (easing) {
-      await clickText('Natural', { minX: 1340, last: true }); await wait(700);
-      await p.locator('[role=option],[role=menuitem],[role=menuitemradio]').filter({ hasText: new RegExp(`^${easing}$`) }).first().click(); await wait(700);
+      const shown = await p.evaluate(() => [...document.querySelectorAll('[role=dialog],[data-radix-popper-content-wrapper]')].map(x => (x.innerText.match(/Easing\s*\n?\s*(\S+)/) || [])[1]).find(Boolean));
+      if (shown !== easing) {
+        await clickText('Natural', { minX: 1340, last: true }); await wait(700);
+        await p.locator('[role=option],[role=menuitem],[role=menuitemradio]').filter({ hasText: new RegExp(`^${easing}$`) }).first().click(); await wait(700);
+      }
     }
     const v = await p.evaluate(() => [...document.querySelectorAll('[role=dialog],[data-radix-popper-content-wrapper]')].map(x => [...x.querySelectorAll('input')].map(i => i.value).join(' to ') + ' ' + (x.innerText.match(/Easing\s*\n?\s*(\S+)/) || [])[1]).join(' / '));
     await p.getByRole('button', { name: 'Close panel' }).last().click().catch(() => {}); await wait(500);
@@ -237,12 +278,23 @@ const onKey = () => p.evaluate(() => { const lab = [...document.querySelectorAll
 const key = async (sec, w) => {
     for (let attempt = 0; attempt < 3; attempt++) {
       const r = await focus(sec); const y = await zoomKeyframeY();
-      await p.mouse.click(r.x0 + sec * r.pps, y); await wait(800); await panel('Properties');
-      const now = (await timecode()).now.split(':').reduce((m, x) => m * 60 + +x, 0);
-      if (await onKey() && Math.abs(now - sec) < 0.12) {
+      // click the diamond itself, the one nearest where the ruler puts <sec>, since the ruler's own x can run 30 pixels out
+      const want = r.x0 + sec * r.pps;
+      const hit = await p.evaluate(want => [...document.querySelectorAll('[class*="TimelineAnimationControl"]')].filter(e => !e.dataset.testid).map(e => e.getBoundingClientRect()).filter(q => q.width > 8 && q.width < 24 && q.height > 8 && q.height < 24).map(q => [q.x + q.width / 2, q.y + q.height / 2]).sort((a, c) => Math.abs(a[0] - want) - Math.abs(c[0] - want))[0] || null, want);
+      await p.mouse.click(hit ? hit[0] : want, hit ? hit[1] : y); await wait(800); await panel('Properties');
+      let now = (await timecode()).now.split(':').reduce((m, x) => m * 60 + +x, 0);
+      // a first click on a diamond of a zoom that is not the selected one only selects that zoom, so it takes a second
+      // the timecode shows tenths rounded down, so a diamond at 6.3 can read 6.2 and the next one along reads above it
+      const onTime = () => sec - now > -0.04 && sec - now < 0.12;
+      if (!onTime()) {
+        const again = await p.evaluate(want => [...document.querySelectorAll('[class*="TimelineAnimationControl"]')].filter(e => !e.dataset.testid).map(e => e.getBoundingClientRect()).filter(q => q.width > 8 && q.width < 24 && q.height > 8 && q.height < 24).map(q => [q.x + q.width / 2, q.y + q.height / 2]).sort((a, c) => Math.abs(a[0] - want) - Math.abs(c[0] - want))[0] || null, want);
+        await p.mouse.click(again ? again[0] : want, again ? again[1] : y); await wait(800);
+        now = (await timecode()).now.split(':').reduce((m, x) => m * 60 + +x, 0);
+      }
+      if (await onKey() && onTime()) {
         // with many zooms the Animation list pushes Size and position off the top of the panel, where field() cannot reach it
       await p.evaluate(() => { const lab = [...document.querySelectorAll('div,span,label')].find(e => e.children.length === 0 && e.textContent.trim() === 'W' && e.getBoundingClientRect().x > 1235); lab?.scrollIntoView({ block: 'center' }); for (const el of [document.scrollingElement, document.body, document.documentElement]) if (el) el.scrollTop = 0; }); await wait(400);
-      if (w) { await field('W', w); await field('X', 1080); await field('Y', 1920); }
+      if (w) { await field('W', w); await field('X', SX ?? s(1080)); await field('Y', s(1920)); }
         return `${await readField('W')} at ${await readField('X')},${await readField('Y')}`;
       }
     }
@@ -327,6 +379,120 @@ const commands = {
     }
     console.log('left', JSON.stringify((await gaps()).map(g => g.s)));
   },
+  // end the cut at <sec> by dragging the script's last clip's right edge in, zoomed in: node descript.mjs tail 60.45
+  // The mouse is released in a finally, because a drag that threw with it held took the whole last clip off (311).
+  // It only ever shortens, and it prints the total before and after so `check` can be read against it
+  async tail(sec) {
+    const end = +sec, total = (await timecode()).total.split(':').reduce((a, x) => a * 60 + +x, 0);
+    if (!(end < total)) { console.log('REFUSE: the cut already ends at', total); return; }
+    const r = await focus(end);
+    const last = p.locator('[data-testid="timeline-tau"][class*="IsLast"]');
+    if ((await last.count()) !== 1) { console.log('REFUSE: found', await last.count(), 'last script clips on screen'); return; }
+    const c = await last.boundingBox();
+    const startSec = (c.x - r.x0) / r.pps, edgeSec = (c.x + c.width - r.x0) / r.pps;
+    if (end < startSec + 0.3) { console.log('REFUSE:', end, 'is before the last clip starts at', startSec.toFixed(2)); return; }
+    await p.mouse.move(c.x + c.width - 30, c.y + c.height / 2); await wait(500);
+    // the handle is not a child of its clip, so it is found by where it sits, on the clip's right edge
+    const h = await p.evaluate(([right, top]) => { const e = [...document.querySelectorAll('[class*="HandleRight"]')].find(e => { const q = e.getBoundingClientRect(); return Math.abs(q.x + q.width - right) < 4 && Math.abs(q.y - top) < 6; }); if (!e) return null; const q = e.getBoundingClientRect(); return { x: q.x + q.width / 2, y: q.y + q.height / 2 }; }, [c.x + c.width, c.y]);
+    if (!h) { console.log('REFUSE: the last clip shows no HandleRight; check the selector (317)'); return; }
+    const x2 = h.x - (edgeSec - end) * r.pps;
+    try {
+      await p.mouse.move(h.x, h.y); await wait(200); await p.mouse.down(); await wait(300);
+      for (let i = 1; i <= 30; i++) { await p.mouse.move(h.x + (x2 - h.x) * i / 30, h.y); await wait(20); }
+      await wait(500);
+    } finally { await p.mouse.up(); }
+    await wait(1500);
+    console.log('edge was at', edgeSec.toFixed(2), 'total', total, '->', (await timecode()).total);
+  },
+  // take a pause off the end of the script clip that ends at <edge> by dragging its right edge in <seconds>, which pulls
+  // everything after it earlier: node descript.mjs trimend 8.23 1.15
+  // For a last word Descript has stretched over a look at the notes, where no gap chip is drawn and deleting the word
+  // would take its sound (331, 16 Nov 2026, "deal" ran 1.5 seconds). `edges` shows where the sound stops; leave about
+  // 0.15 seconds after it. The word can drop off the transcript, and `correct` on the word before puts it back
+  async trimend(edge, sec) {
+    const e = +edge, cut = +sec;
+    // a negative <sec> drags the edge out instead, bringing back source after the clip's end, such as a second take of
+    // the opening recorded for another cut (the homepage film's "my page" line for its Instagram copy, 24 Nov 2026)
+    if (!(cut !== 0 && cut > -3 && cut < 3)) { console.log('REFUSE: trimend takes -3 to 3 seconds, not 0'); return; }
+    const before = (await timecode()).total;
+    const r = await focus(e);
+    const c = await p.evaluate(x => { const q = [...document.querySelectorAll('[data-testid="timeline-tau"]')].map(t => t.getBoundingClientRect()).find(q => Math.abs(q.x + q.width - x) < 4); return q && { x: q.x, y: q.y, w: q.width, h: q.height }; }, r.x0 + e * r.pps);
+    if (!c) {
+      const ends = await p.evaluate(() => [...document.querySelectorAll('[data-testid="timeline-tau"]')].map(t => { const q = t.getBoundingClientRect(); return q.x + q.width; }));
+      console.log('REFUSE: no script clip ends at', e, '| clip ends on screen:', ends.filter(x => x > 0 && x < 1230).map(x => ((x - r.x0) / r.pps).toFixed(2)).join(', ')); return;
+    }
+    if (cut > 0 && c.w / r.pps < cut + 0.3) { console.log('REFUSE: the clip on screen is only', (c.w / r.pps).toFixed(2), 'seconds long'); return; }
+    await p.mouse.move(c.x + c.w - 30, c.y + c.h / 2); await wait(500);
+    const h = await p.evaluate(([right, top]) => { const e = [...document.querySelectorAll('[class*="HandleRight"]')].find(e => { const q = e.getBoundingClientRect(); return Math.abs(q.x + q.width - right) < 4 && Math.abs(q.y - top) < 6; }); if (!e) return null; const q = e.getBoundingClientRect(); return { x: q.x + q.width / 2, y: q.y + q.height / 2 }; }, [c.x + c.w, c.y]);
+    if (!h) { console.log('REFUSE: the clip shows no HandleRight; check the selector'); return; }
+    const x2 = h.x - cut * r.pps;
+    try {
+      await p.mouse.move(h.x, h.y); await wait(200); await p.mouse.down(); await wait(300);
+      for (let i = 1; i <= 30; i++) { await p.mouse.move(h.x + (x2 - h.x) * i / 30, h.y); await wait(20); }
+      await wait(500);
+    } finally { await p.mouse.up(); }
+    await wait(1500);
+    console.log('trimend', e, (cut > 0 ? '-' + cut : '+' + -cut), 'total', before, '->', (await timecode()).total);
+  },
+  // take a silence out of the middle of a line, which no gap pass sees because Descript stretches the word before it over
+  // the pause: split the script at <from> and at <to> and delete the piece between (336, 23 Nov 2026, 1.6 seconds between
+  // "using AI," and "so follow along" in the sign-off). Times from `silences`, about 0.12 seconds inside each end of the
+  // silence so no sound goes. The word stretched over the piece drops off the transcript, and `correct` on the word before
+  // puts it back; `silences` and `transcript` straight after are the check. node descript.mjs snip 62.35 63.7
+  async snip(from, to) {
+    const a = +from, z = +to;
+    if (!(z > a && z - a < 4)) { console.log('REFUSE: snip takes a stretch under 4 seconds'); return; }
+    const before = (await timecode()).total;
+    const clipAt = (sec, r) => p.evaluate(x => { const q = [...document.querySelectorAll('[data-testid="timeline-tau"]')].map(t => t.getBoundingClientRect()).find(q => q.x < x - 3 && q.x + q.width > x + 3); return q && { y: q.y + q.height / 2 }; }, r.x0 + sec * r.pps);
+    let r = await focus((a + z) / 2);
+    for (const sec of [z, a]) {
+      r = await ruler();
+      const x = r.x0 + sec * r.pps; if (x < 10 || x > 1220) { console.log('REFUSE:', sec, 'is off screen at this zoom'); return; }
+      const c = await clipAt(sec, r); if (!c) { console.log('REFUSE: no script clip runs through', sec, '(too near a clip edge?)'); return; }
+      await p.mouse.click(x, c.y); await wait(600);
+      const now = (await timecode()).now.split(':').reduce((m, v) => m * 60 + +v, 0);
+      if (Math.abs(now - sec) > 0.11) { console.log('REFUSE: the playhead went to', now, 'not', sec); return; }
+      await p.locator('[data-testid="split-timeline-button"]').click(); await wait(900);
+    }
+    r = await ruler();
+    const mid = r.x0 + ((a + z) / 2) * r.pps;
+    const piece = await p.evaluate(x => { const q = [...document.querySelectorAll('[data-testid="timeline-tau"]')].map(t => t.getBoundingClientRect()).find(q => q.x <= x && q.x + q.width >= x); return q && { x: q.x, w: q.width, y: q.y + q.height / 2 }; }, mid);
+    if (!piece) { console.log('REFUSE: no piece under the middle after the splits; check with segments'); return; }
+    const len = piece.w / r.pps;
+    if (Math.abs(len - (z - a)) > 0.12) { console.log('REFUSE: the piece between the splits is', len.toFixed(2), 's, not', (z - a).toFixed(2), '; nothing deleted, undo the splits with the Undo button'); return; }
+    await p.mouse.click(mid, piece.y, { button: 'right' }); await wait(700);
+    const del = p.locator('[role=menuitem]').filter({ hasText: /^Delete$/ }).first();
+    if (!(await del.count())) { await p.keyboard.press('Escape'); console.log('REFUSE: no Delete in the menu; the splits are in, undo them with the Undo button'); return; }
+    await del.click(); await wait(1500);
+    console.log('snip', a, 'to', z, `(${len.toFixed(2)}s)`, 'total', before, '->', (await timecode()).total);
+  },
+  // give back the start of the script clip that begins at <edge> by dragging its left edge out <seconds>, which reveals the
+  // source media before it and pushes everything after it later: node descript.mjs lead 14.39 0.2
+  // The gap passes cut to Descript's word timings, which sit tight on a line's first sound, so a line after a long pause
+  // can lose its opening consonant (IMG_6078, 15 Nov 2026, six lines, Oli: "get some of the words back in"). Run the
+  // latest edge first, so the earlier ones stay put; `edges` shows which edges start on full speech
+  async lead(edge, sec) {
+    const e = +edge, add = +sec;
+    // a negative <sec> drags the edge in instead, taking out silence after a line's start that `silences` reports as a lead
+    if (!(add !== 0 && add > -1 && add < 1)) { console.log('REFUSE: lead takes -1 to 1 seconds, not 0'); return; }
+    const before = (await timecode()).total;
+    const r = await focus(e);
+    const c = await p.evaluate(x => { const q = [...document.querySelectorAll('[data-testid="timeline-tau"]')].map(t => t.getBoundingClientRect()).find(q => Math.abs(q.x - x) < 4); return q && { x: q.x, y: q.y, w: q.width, h: q.height }; }, r.x0 + e * r.pps);
+    if (!c) { console.log('REFUSE: no script clip starts at', e); return; }
+    await p.mouse.move(c.x + 30, c.y + c.h / 2); await wait(500);
+    // grabbed low on its left side, because the fade dot (TimelineFader__FadeHandle) sits over the handle's middle and a
+    // grab there drags the fade instead (IMG_6078)
+    const h = await p.evaluate(([left, top]) => { const e = [...document.querySelectorAll('.TimelineTau__HandleLeft')].find(e => { const q = e.getBoundingClientRect(); return Math.abs(q.x - left) < 4 && Math.abs(q.y - top) < 6; }); if (!e) return null; const q = e.getBoundingClientRect(); return { x: q.x + 2, y: q.y + q.height - 3 }; }, [c.x, c.y]);
+    if (!h) { console.log('REFUSE: the clip shows no HandleLeft; check the selector'); return; }
+    const x2 = h.x - add * r.pps;
+    try {
+      await p.mouse.move(h.x, h.y); await wait(200); await p.mouse.down(); await wait(300);
+      for (let i = 1; i <= 30; i++) { await p.mouse.move(h.x + (x2 - h.x) * i / 30, h.y); await wait(20); }
+      await wait(500);
+    } finally { await p.mouse.up(); }
+    await wait(1500);
+    console.log('lead', e, (add > 0 ? '+' : '') + add, 'total', before, '->', (await timecode()).total);
+  },
   // trim a clip's end to <sec>, the cover image's 5.0s: coarse with the whole reel on screen, then fine zoomed in, the
   // same two passes the text cover uses. An image dropped from Overlays comes in as long as the whole reel (257)
   async trim(id, sec) {
@@ -358,7 +524,9 @@ const commands = {
     await toStart();
     const onScreen = () => p.evaluate(() => [...document.querySelectorAll('.Wordbar__FullGap')].map(e => { const r = e.getBoundingClientRect(); return { s: parseFloat(e.querySelector('.Wordbar__FullGap__TimeIndicator')?.textContent), x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, l: r.x }; }));
     const found = []; const skip = []; let removed = 0;
-    for (let step = 0; step < 80; step++) {
+    // the walk ends at the end of the video; the cap only guards a ruler that never reads the end (a 40 minute talk is
+    // about 370 screens at this zoom, so the old 80 stopped eight minutes in)
+    for (let step = 0; step < 1000; step++) {
       for (let i = 0; i < 40; i++) {
         const r0 = await ruler(); const g = (await onScreen()).find(g => g.s >= +min && g.s < 3 && !kept(g) && g.w < 600 && g.l > 15 && g.l + g.w < 1215 && !(r0 && skip.some(t => Math.abs(t - (g.x - r0.x0) / r0.pps) < 0.1)));
         if (!g) break;
@@ -384,7 +552,7 @@ const commands = {
         const before = await words();
         await p.mouse.click(g.x, g.y); await wait(400); await p.keyboard.press('Backspace'); await wait(1000);
         if ((await words()) !== before) {
-          await p.evaluate(() => document.activeElement?.blur()); await p.keyboard.press('Meta+z'); await wait(2000);
+          await p.evaluate(() => document.activeElement?.blur()); await p.locator('button[aria-label^="Undo"]').first().click(); await wait(2200);
           console.log('NOT a pause, it held words; undone', g.s, 'at', at, (await words()) === before ? 'restored' : 'CHECK THE TRANSCRIPT');
           skip.push(at); continue;
         }
@@ -396,6 +564,83 @@ const commands = {
     }
     if (del === '--delete') console.log('removed', removed, 'total', (await timecode()).total);
     else console.log('short gaps', JSON.stringify(found));
+  },
+  // the pauses in a video past about ten minutes, where the fitted word bar draws a few chips and placeholders for the rest,
+  // so `gaps` misses most of them (part 8, 9 Nov 2026, 5 of about 25). Walks the timeline zoomed in and reads the waveform
+  // under each chip, so a chip with speech under it, a take Descript never transcribed, is listed and left.
+  // node descript.mjs longgaps [min seconds, 1 by default] [--delete], which undoes any delete that took words
+  async longgaps(min = '1', del) {
+    const words = async () => (await blocks()).map(b => b[1]).join(' ').replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+    const total = () => timecode().then(t => t.total.split(':').reduce((a, x) => a * 60 + +x, 0));
+    const chips = () => p.evaluate(() => [...document.querySelectorAll('.Wordbar__FullGap')].filter(e => !/m/.test(e.querySelector('.Wordbar__FullGap__TimeIndicator')?.textContent || '')).map(e => { const r = e.getBoundingClientRect(); return { s: parseFloat(e.querySelector('.Wordbar__FullGap__TimeIndicator')?.textContent), x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, l: r.x }; }));
+    // the longest run of columns where the waveform is drawn taller than the flat line of a silence
+    const LOUDEST = `import sys,io
+from PIL import Image
+im=Image.open(io.BytesIO(sys.stdin.buffer.read())).convert('L');w,h=im.size;px=im.load();best=run=0
+for x in range(w):
+  bg=max(px[x,y] for y in range(h));n=sum(1 for y in range(h) if bg-px[x,y]>50)
+  run=run+1 if n>=5 else 0;best=max(best,run)
+print(best)`;
+    const speech = async (g, pps) => {
+      const box = await p.evaluate(() => { const r = document.querySelector('svg[class*="Waveform-module"]')?.getBoundingClientRect(); return r && { y: r.y, h: r.height }; });
+      const png = await p.screenshot({ clip: { x: g.l, y: box.y, width: g.w, height: box.h } });
+      return +execFileSync('python3', ['-c', LOUDEST], { input: png }).toString() / pps;
+    };
+    await fit(); await zoom('in', 2); await toStart();
+    const seen = []; let removed = 0;
+    for (let step = 0; step < 1000; step++) {
+      for (let i = 0; i < 40; i++) {
+        const r = await ruler(); if (!r) break;
+        const g = (await chips()).find(g => g.s >= +min && g.l > 15 && g.l + g.w < 1215 && !seen.some(t => Math.abs(t - (g.x - r.x0) / r.pps) < 0.1));
+        if (!g) break;
+        const at = +((g.l - r.x0) / r.pps).toFixed(1), run = await speech(g, r.pps);
+        seen.push((g.x - r.x0) / r.pps);
+        if (run >= 0.3) { console.log('KEPT, speech under it', g.s, 'at', at, 'longest run', run.toFixed(2)); continue; }
+        if (del !== '--delete') { console.log('silent', g.s, 'at', at, 'longest run', run.toFixed(2)); continue; }
+        const before = await words();
+        await p.mouse.click(g.x, g.y); await wait(400); await p.keyboard.press('Backspace'); await wait(1200);
+        if ((await words()) !== before) {
+          await p.evaluate(() => document.activeElement?.blur()); await p.locator('button[aria-label^="Undo"]').first().click(); await wait(2200);
+          console.log('NOT a pause, it held words; undone', g.s, 'at', at, (await words()) === before ? 'restored' : 'CHECK THE TRANSCRIPT');
+          continue;
+        }
+        removed++; seen.pop(); console.log('deleted', g.s, 'at', at, '->', (await timecode()).total);
+      }
+      const r = await ruler(); if (!r || (1215 - r.x0) / r.pps >= await total()) break;
+      await unscrollPage(); await p.mouse.move(600, r.y + 60); await p.mouse.wheel(400, 0); await wait(700);
+    }
+    if (del === '--delete') console.log('removed', removed, 'total', (await timecode()).total);
+  },
+  // the waveform around every script clip edge, zoomed in, saved as edge-<sec>.png with the edge drawn in red, plus the
+  // drawn height just either side (read only). A cut that bit into a word shows speech running hard up to the line on
+  // one side, where a clean cut sits in a dip on both (IMG_6078, 15 Nov 2026, Oli: "you've massively over cropped it").
+  // node descript.mjs edges [seconds either side, 0.4 by default]
+  async edges(span = '0.4') {
+    const w = +span;
+    await fit();
+    const d = await p.evaluate(() => [...document.querySelectorAll('.TimelineTau[data-duration]')].map(e => parseFloat(e.getAttribute('data-duration'))));
+    const cuts = []; let acc = 0; for (const s of d.slice(0, -1)) { acc += s; cuts.push(+acc.toFixed(2)); }
+    const HEIGHT = `import sys,io,json
+from PIL import Image, ImageDraw
+im=Image.open(io.BytesIO(sys.stdin.buffer.read())).convert('RGB');g=im.convert('L');W,H=g.size;px=g.load()
+col=[]
+for x in range(W):
+  bg=max(px[x,y] for y in range(H));col.append(sum(1 for y in range(H) if bg-px[x,y]>50))
+m=W//2;k=max(2,int(W*float(sys.argv[2])/(2*float(sys.argv[1]))))
+L=sum(col[m-k:m])/k;R=sum(col[m+1:m+1+k])/k
+ImageDraw.Draw(im).line([(m,0),(m,H)],fill=(255,0,0),width=2);im.save(sys.argv[3])
+print(json.dumps([round(L,1),round(R,1),max(col)]))`;
+    for (const e of cuts) {
+      const r = await focus(e);
+      const x = r ? r.x0 + e * r.pps : 0, half = r ? w * r.pps : 0;
+      // the script's own waveform, inside its paragraph clips; the first Waveform on the page is an overlay's click track
+      // whenever an overlay sits above the script
+      const box = r && await p.evaluate(x => { const s = [...document.querySelectorAll('[data-testid="timeline-tau"] svg[class*="Waveform-module"]')].map(e => e.getBoundingClientRect()).find(q => q.x - 2 <= x && q.x + q.width + 2 >= x); return s && { y: s.y, h: s.height }; }, x);
+      if (!r || !box) { console.log(e, 'no ruler or script waveform'); continue; }
+      const png = await p.screenshot({ clip: { x: Math.max(0, x - half), y: box.y, width: 2 * half, height: box.h } });
+      const [L, R, top] = JSON.parse(execFileSync('python3', ['-c', HEIGHT, String(w), '0.06', `edge-${e}.png`], { input: png }).toString());
+      console.log(e, 'height in the 0.06s before', L, 'after', R, 'loudest', top, `edge-${e}.png`);
+    }
   },
   // start and length of each script segment (one per transcript block), for the card and click times
   async segments() {
@@ -420,12 +665,118 @@ const commands = {
       // a scroll can leave the page itself scrolled, which hides the ruler's labels for a moment
       for (let k = 0; !r && k < 4; k++) { await unscrollPage(); await wait(600); r = await ruler(); }
       if (!r) { console.log('lost the ruler near', [...seen.keys()].pop(), 's; run again'); break; }
-      const ws = await p.evaluate(() => [...document.querySelectorAll('.Wordbar__Word')].map(e => [e.textContent.trim(), e.getBoundingClientRect().x]).filter(([t, x]) => t && x > 0 && x < 1230));
+      // under load the timeline is still scrolling half a second after the wheel, and words read against a ruler taken a
+      // moment earlier came out up to 0.45s early on two passes of the same cut (326, 13 Nov 2026), so the ruler is read
+      // until two readings agree, and again after the words, and a pass where it moved is read again
+      const readWords = () => p.evaluate(() => [...document.querySelectorAll('.Wordbar__Word')].map(e => [e.textContent.trim(), e.getBoundingClientRect().x]).filter(([t, x]) => t && x > 0 && x < 1230));
+      let ws = null;
+      for (let k = 0; k < 12; k++) {
+        await wait(300); const n = await ruler(); if (!n) continue;
+        if (Math.abs(n.x0 - r.x0) > 0.5) { r = n; continue; }
+        const got = await readWords(); const after = await ruler();
+        if (after && Math.abs(after.x0 - n.x0) <= 0.5) { r = n; ws = got; break; }
+        r = after || n;
+      }
+      if (!ws) { console.log('the timeline would not settle near', [...seen.keys()].pop(), 's; run again'); break; }
       for (const [t, x] of ws) { const s = (x - r.x0) / r.pps; if (s >= 0) seen.set(s.toFixed(2), t); }
       if (r.x0 + total * r.pps < 1230) break;
       await p.mouse.move(600, r.y + 60); await p.mouse.wheel(900, 0); await wait(500);
     }
-    for (const [s, t] of [...seen].sort((a, c) => +a[0] - +c[0])) console.log(`${s}\t${t}`);
+    const rows = [...seen].sort((a, c) => +a[0] - +c[0]);
+    for (const [s, t] of rows) console.log(`${s}\t${t}`);
+    // a pause can hide inside a group's last word, Descript stretching it over a look at the notes (312's "usage.", 334's
+    // "and he calls it the canary" at 3.7 seconds for six words, which Oli found after the finish, 20 Nov 2026), so every
+    // group running slower than 0.6 seconds a word is listed, to be read on `edges` and taken in with `trimend`
+    const groups = rows.filter(([s, t], i) => !(i + 1 < rows.length && rows[i + 1][1] === t && +rows[i + 1][0] - +s < 0.05));
+    const slow = [];
+    groups.forEach(([s, t], i) => {
+      const end = i + 1 < groups.length ? +groups[i + 1][0] : total;
+      const n = t.split(/\s+/).filter(Boolean).length, per = (end - +s) / n;
+      if (per > 0.6 && end - +s > 0.9) slow.push(`${s} to ${end.toFixed(2)}, ${(end - +s).toFixed(2)}s for ${n} word${n > 1 ? 's' : ''}: ${t}`);
+    });
+    console.log(slow.length ? `SLOW, a pause may hide in the last word, read each on edges:\n${slow.join('\n')}` : 'SLOW none');
+  },
+  // every silence in the cut, read off the script's own waveform rather than Descript's word timings, which stretch a line's
+  // last word over the pause after it so no gap chip shows (336, 23 Nov 2026, "which is great" ran on 1.2 seconds of
+  // silence that `shortgaps` never saw and the SLOW list passed once a guessed trim brought it under 0.6 seconds a word).
+  // Each clip's waveform is an SVG path of amplitude points in the page, so the timeline is walked zoomed in, every point
+  // placed on the ruler, and each run quieter than the floor for <min> seconds or more is listed with the clip edge it
+  // touches: a tail (silence before a clip's end), a lead (after a clip's start) or inside a line. Read only.
+  // node descript.mjs silences [min seconds, 0.25] [floor, 1.5 of the waveform's 50]
+  async silences(min = '0.25', floor = '1.5') {
+    const MIN = +min, TH = +floor;
+    const total = (await timecode()).total.split(':').reduce((a, x) => a * 60 + +x, 0);
+    await fit();
+    const d = await p.evaluate(() => [...document.querySelectorAll('.TimelineTau[data-duration]')].map(e => parseFloat(e.getAttribute('data-duration'))));
+    const edges = []; let acc = 0; for (const x of d) { acc += x; edges.push(+acc.toFixed(2)); }
+    await zoom('in', 3); await toStart();
+    const amp = new Map();
+    for (let i = 0; i < 400; i++) {
+      let r = await ruler();
+      for (let k = 0; !r && k < 4; k++) { await unscrollPage(); await wait(600); r = await ruler(); }
+      if (!r) { console.log('lost the ruler; run again'); break; }
+      let pts = null;
+      for (let k = 0; k < 12; k++) {
+        await wait(300); const n = await ruler(); if (!n) continue;
+        if (Math.abs(n.x0 - r.x0) > 0.5) { r = n; continue; }
+        // Descript draws each clip's fine waveform in pieces as it loads, so a clip whose path stops short of its own width
+        // on screen is waited on, the timeline nudged to redraw it, for up to about fifteen seconds (336, 23 Nov 2026)
+        const readAll = () => p.evaluate(() => { let short = 0; const pts = [...document.querySelectorAll('[data-testid="timeline-tau"] svg[class*="Waveform-module"]')].flatMap(sv => {
+          const b = sv.getBoundingClientRect(), vbw = +(sv.getAttribute('viewBox') || '0 0 1 1').split(' ')[2] || 1;
+          // a clip holding an earlier cut draws one path per piece of the source, so every path is read, not the first
+          const dd = [...sv.querySelectorAll('path')].map(q => q.getAttribute('d') || '').join(' ');
+          const ps = [...dd.matchAll(/[ML]([0-9.]+),([0-9.]+)/g)].map(m => [b.x + (+m[1]) * b.width / vbw, Math.abs(+m[2] - 50)]);
+          const lo = Math.max(b.x, 0), hi = Math.min(b.x + b.width, 1230), mx = Math.max(-1e9, ...ps.map(q => q[0]));
+          if (hi - lo > 8 && mx < hi - 6) short = Math.max(short, hi - Math.max(mx, lo));
+          return ps; }); return { pts, short }; });
+        let got = await readAll();
+        for (let w = 0; w < 10 && got.short > 0; w++) { await p.mouse.move(600, n.y + 60); await p.mouse.wheel(w % 2 ? 1 : -1, 0); await wait(1500); got = await readAll(); }
+        if (got.short > 0) console.log('PARTIAL: a clip near', ((600 - n.x0) / n.pps).toFixed(1), 's is still drawn', got.short.toFixed(0), 'pixels short');
+        got = got.pts;
+        const after = await ruler();
+        if (after && Math.abs(after.x0 - n.x0) <= 0.5) { r = n; pts = got; break; }
+        r = after || n;
+      }
+      if (!pts) { console.log('the timeline would not settle; run again'); break; }
+      // Descript first draws a coarse waveform, about 12 points a second, and fills in the fine one, about 80, a moment later;
+      // the coarse one averages quiet speech into silence (336's "for yourself." read as a second of silence and a snip placed
+      // on it took "so"), so a screen is read again until it is fine, and the run stops rather than report off a coarse one
+      const onScreen = pts.filter(([x]) => x >= 0 && x <= 1230), span = 1230 / r.pps;
+      if (onScreen.length / span < 40) {
+        let ok = false;
+        for (let k = 0; k < 8 && !ok; k++) { await wait(1500); const again = await p.evaluate(() => [...document.querySelectorAll('[data-testid="timeline-tau"] svg[class*="Waveform-module"]')].flatMap(sv => { const b = sv.getBoundingClientRect(), vbw = +(sv.getAttribute('viewBox') || '0 0 1 1').split(' ')[2] || 1; const dd = [...sv.querySelectorAll('path')].map(q => q.getAttribute('d') || '').join(' '); return [...dd.matchAll(/[ML]([0-9.]+),([0-9.]+)/g)].map(m => [b.x + (+m[1]) * b.width / vbw, Math.abs(+m[2] - 50)]); }));
+          const n = again.filter(([x]) => x >= 0 && x <= 1230).length; if (n / span >= 40) { pts = again; ok = true; } }
+        const blank = (await ruler()) && onScreen.length === 0;
+        if (!ok && !blank) { console.log('COARSE: the waveform near', ((600 - r.x0) / r.pps).toFixed(1), 's stayed at', (onScreen.length / span).toFixed(0), 'points a second; run again, nothing reported'); return; }
+      }
+      if (process.env.DBG) { const xs = pts.filter(([x]) => x >= 0 && x <= 1230).map(([x]) => (x - r.x0) / r.pps); console.log('page x0', r.x0.toFixed(0), 'pps', r.pps.toFixed(1), 'view', (-r.x0 / r.pps).toFixed(2), 'to', ((1230 - r.x0) / r.pps).toFixed(2), 'points', xs.length, 'from', Math.min(...xs).toFixed(2), 'to', Math.max(...xs).toFixed(2)); }
+      for (const [x, a] of pts) { if (x < 0 || x > 1230) continue; const t = +((x - r.x0) / r.pps).toFixed(2); if (t < 0 || t > total) continue; amp.set(t, Math.max(amp.get(t) ?? 0, a)); }
+      if (r.x0 + total * r.pps < 1230) break;
+      // a step of 600 pixels overlaps the last screen, since a 900 pixel step left stretches unread (336's 5.25 to 6.28)
+      await p.mouse.move(600, r.y + 60); await p.mouse.wheel(600, 0); await wait(500);
+    }
+    const ts = [...amp.keys()].sort((a, b) => a - b);
+    if (process.env.DUMP) { const [lo, hi] = process.env.DUMP.split('-').map(Number); console.log(ts.filter(t => t >= lo && t <= hi).map(t => `${t.toFixed(2)}:${amp.get(t).toFixed(1)}`).join(' ')); }
+    // a hole in the points is unread, never silence, so it ends a run and is reported on its own
+    const runs = [], holes = []; let run = null, prev = null;
+    for (const t of ts) {
+      if (prev !== null && t - prev > 0.06) { if (run) { runs.push(run); run = null; } holes.push([prev, t]); }
+      const q = amp.get(t) < TH; if (q && !run) run = [t, t]; else if (q) run[1] = t; else if (run) { runs.push(run); run = null; }
+      prev = t;
+    }
+    if (run) runs.push(run);
+    if (ts.length && ts[0] > 0.06) holes.unshift([0, ts[0]]);
+    if (ts.length && total - ts[ts.length - 1] > 0.06) holes.push([ts[ts.length - 1], total]);
+    const out = runs.filter(([a, z]) => z - a >= MIN).map(([a, z]) => {
+      const inside = edges.find(e => e > a + 0.05 && e < z - 0.05 && e < total - 0.05);
+      if (inside !== undefined) return `${a.toFixed(2)} to ${z.toFixed(2)}  ${(z - a).toFixed(2)}s  join at ${inside}, tail ${(inside - a).toFixed(2)} and lead ${(z - inside).toFixed(2)}`;
+      const tail = edges.find(e => Math.abs(e - z) < 0.12), lead = [0, ...edges].find(e => Math.abs(e - a) < 0.12);
+      const where = tail !== undefined && tail < total - 0.05 ? `tail, clip ends ${tail}` : lead !== undefined && lead > 0 ? `lead, clip starts ${lead}` : a < 0.12 ? 'before the first word' : tail !== undefined ? 'after the last word' : 'inside a line';
+      return `${a.toFixed(2)} to ${z.toFixed(2)}  ${(z - a).toFixed(2)}s  ${where}`;
+    });
+    console.log(`read ${ts.length} points over ${total.toFixed(2)}s, edges ${edges.slice(0, -1).join(' ')}`);
+    console.log(out.length ? out.join('\n') : `no silence of ${MIN}s or more`);
+    if (holes.length) console.log(`UNREAD, run again before trusting the list: ${holes.map(([a, z]) => `${a.toFixed(2)} to ${z.toFixed(2)}`).join(', ')}`);
   },
   async fit() { console.log(await fit()); },
   // reload the editor, for a stale page: a frozen seek after drop or place (255), or a connector upload that stays greyed in
@@ -450,7 +801,12 @@ const commands = {
     // only clips drawn on screen are in the page, so both lists are taken with the whole timeline fitted;
     // zoomed in, a card scrolled out of view reads as new and the next move takes the wrong one (249, 5 Oct 2026)
     await fit(); const before = new Set((await clips()).map(c => c.id));
-    await drag(r.x + r.width / 2, r.y + r.height / 2, +x, +y); await wait(6000);
+    // from 5 Nov 2026 a drag of the file onto the canvas adds nothing, so the file's own right-click "Add as new layer"
+    // puts it on at the playhead; the drag stays as the fallback
+    await p.mouse.click(r.x + r.width / 2, r.y + r.height / 2, { button: 'right' }); await wait(800);
+    const add = p.getByRole('menuitem', { name: 'Add as new layer' });
+    if (await add.count()) await add.click(); else { await p.keyboard.press('Escape'); await drag(r.x + r.width / 2, r.y + r.height / 2, +x, +y); }
+    await wait(6000);
     await fit(); const added = (await clips()).filter(c => !before.has(c.id));
     if (added.length !== 1) console.log('WARNING: expected one new clip, found', added.length);
     console.log('added', JSON.stringify(added));
@@ -483,19 +839,19 @@ const commands = {
   async capy(y) {
     // picked from the Layers list, never the track: with the caption track below the timeline's fold the click took
     // the Script and moved the whole video down (287, 21 Oct 2026)
-    await selectLayer('Bold: Two words'); await field('Y', +y);
+    await selectLayer('Bold: Two words'); await field('Y', s(+y));
     console.log('captions', JSON.stringify({ W: await readField('W'), H: await readField('H'), X: await readField('X'), Y: await readField('Y') }));
   },
   // move a layer picked by its name in the Layers list: node descript.mjs layery Script 1920
   async layery(name, y) {
     if (name === 'Script') await selectScript(); else await selectLayer(name);
-    await field('Y', +y); console.log(await selectedTitle(), 'Y', await readField('Y'));
+    await field('Y', s(+y)); console.log(await selectedTitle(), 'Y', await readField('Y'));
   },
   async place(id, w, x, y) {
     const c = await safeBox(id); await p.mouse.click(c.x + c.width / 2, c.y + 12); await wait(600);
     await panel('Properties');
     console.log('layer', await selectedTitle());
-    await field('W', w); await field('X', x); await field('Y', y);
+    await field('W', s(+w)); await field('X', s(+x)); await field('Y', s(+y));
     await p.screenshot({ path: 'place.png', clip: { x: 1230, y: 50, width: 370, height: 600 } }); console.log('place.png');
   },
   // set a clip's volume and read it back: node descript.mjs vol <clipId> 50
@@ -528,7 +884,9 @@ const commands = {
   // remove every Zoom and pan on the Script layer (to redo the hook zoom)
   async unzoom() {
     await selectScript();
-    for (let i = 0; i < 6; i++) {
+    // enough passes for a reel's every zoom: with the hook, three punches and a push there are nine, and a cap of six left
+    // two behind on 302, after which the next addZoom opened a leftover's settings instead of its own (2 Nov 2026)
+    for (let i = 0; i < 30; i++) {
       const h = await heading('Animation');
       const rows = await p.evaluate(y => [...document.querySelectorAll('div,span')].filter(e => e.children.length === 0 && e.textContent.trim() === 'Zoom and pan' && e.getBoundingClientRect().y > y && e.getBoundingClientRect().x > 1235).map(e => e.getBoundingClientRect().y), h.y);
       if (!rows.length) break;
@@ -546,6 +904,11 @@ const commands = {
     const rail = await p.evaluate(() => ['Project', 'Properties', 'Elements', 'Captions', 'Media'].map(n => [...document.querySelectorAll('div,button')].some(e => e.textContent.trim() === n && e.getBoundingClientRect().x > 1515)));
     const ok = total > 0 && r && r.pps > 0 && bl.length > 0 && btns.every(Boolean) && rail.every(Boolean);
     console.log(ok ? 'OK' : 'FAIL', JSON.stringify({ total, pps: r && +r.pps.toFixed(2), blocks: bl.length, zoomButtons: btns, rail }));
+    // the Script fills the frame before any zoom goes on, so its width is the project's; a phone set to 1080p makes a 1080
+    // by 1920 project, and every position here assumes 2160 unless DESCRIPT_FRAME_W says otherwise (IMG_6048, 13 Nov 2026)
+    await selectScript(); await panel('Properties'); await wait(500);
+    const sw = +(await readField('W'));
+    console.log(sw === FW ? `frame ${sw} wide` : `WARNING the Script is ${sw} wide; if no zoom is on yet, run every command with DESCRIPT_FRAME_W=${sw} in front`);
   },
   // compare the transcript with the script's rows and propose the cuts that leave only the last full take of each row.
   // node descript.mjs plan <script.md> "<heading text>" [--apply]
@@ -556,7 +919,12 @@ const commands = {
     // a row matches where its first words start and the words that follow share most of the row (script rows are close to, not exactly, what was said)
     const { cuts, log } = planCuts(rows, T); log.forEach(l => console.log(l)); if (cuts === null) return;
     if (!cuts.length) { console.log('no cuts: the transcript is the script'); return; }
-    cuts.forEach(([a, z], i) => console.log(`cut ${i + 1}: "${T.slice(a, z).map(x => x.w).join(' ').slice(0, 140)}"`));
+    // a long cut prints its start and its end, and every cut the words kept after it, so where each one stops can be read before --apply
+    cuts.forEach(([a, z], i) => {
+      const said = T.slice(a, z).map(x => x.w).join(' ');
+      const keeps = T.slice(z, z + 6).map(x => x.w).join(' ');
+      console.log(`cut ${i + 1}: "${said.length > 230 ? said.slice(0, 140) + ' [...] ' + said.slice(-80) : said}" | keeps from "${keeps}"`);
+    });
     if (apply !== '--apply') { console.log('dry run; add --apply to make these cuts'); return; }
     for (const [a, z] of cuts.reverse()) {
       const A = T[a], Z = T[z];
@@ -587,16 +955,16 @@ const commands = {
       const row = await p.evaluate(() => { const e = [...document.querySelectorAll('div,span')].find(e => e.children.length === 0 && e.textContent.trim() === 'Bold: Two words' && e.getBoundingClientRect().x > 1235); if (!e) return null; const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; });
       if (row) { await p.mouse.click(row[0], row[1]); await wait(1200); }
     }
-    await field('W', 600); await field('H', 130);
-    if ((await readField('W')) !== '600') { // aspect locked: unlock and set again
+    await field('W', s(600)); await field('H', s(130));
+    if ((await readField('W')) !== String(s(600))) { // aspect locked: unlock and set again
       const h = await heading('Size and position'); await p.mouse.click(1487, h.y + 80); await wait(400);
-      await field('W', 600); await field('H', 130);
+      await field('W', s(600)); await field('H', s(130));
     }
-    if ((await readField('W')) !== '600') { // after the unlock a double click left W at 93 (253, 7 Oct 2026); a single click on the input itself takes
+    if ((await readField('W')) !== String(s(600))) { // after the unlock a double click left W at 93 (253, 7 Oct 2026); a single click on the input itself takes
       const i = await p.evaluate(() => { const e = [...document.querySelectorAll('input')].filter(i => i.getBoundingClientRect().x > 1235)[3]; const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; });
-      await p.mouse.click(i[0], i[1]); await p.keyboard.press('Meta+a'); await p.keyboard.type('600'); await p.keyboard.press('Enter'); await wait(800);
+      await p.mouse.click(i[0], i[1]); await p.keyboard.press('Meta+a'); await p.keyboard.type(String(s(600))); await p.keyboard.press('Enter'); await wait(800);
     }
-    await field('X', 1080); await field('Y', 2480);
+    await field('X', s(1080)); await field('Y', s(2480));
     console.log('captions', JSON.stringify({ W: await readField('W'), H: await readField('H'), X: await readField('X'), Y: await readField('Y') }));
   },
   // the cover line as a text layer, 0 to 5s: Lato Bold 120, W 1800, centre 1080, 900, shadow on
@@ -628,7 +996,7 @@ const commands = {
     await field('Size', 120);
     // width is locked in auto-width mode; the middle of the three mode buttons is fixed width
     const sp = await heading('Size and position'); await p.mouse.click(1410, sp.y + 120); await wait(600);
-    await field('W', +w); await field('X', 1080); await field('Y', 900);
+    await field('W', s(+w)); await field('X', s(1080)); await field('Y', s(900));
     // shadow on, read from the switch so a rerun does not toggle it back off
     await clickText('Effects', { minX: 700 });
     const sw = p.locator('[data-testid="effect-row-shadow"] [role="switch"]:visible').first();
@@ -659,16 +1027,18 @@ const commands = {
     if (next - end < 0.2) { end = Math.round((next - 0.2) * 10) / 10; console.log('rows abut; zoom ends at', end); }
     await commands.unzoom();
     const back = Math.round((next + 0.1) * 10) / 10;
+    // each zoom's diamonds are set straight after it goes on, because once a later zoom is the selected one the earlier
+    // zoom's diamonds stop taking a click (IMG_6003, 8 Nov 2026); zoomat is the proof, not a read back through the diamonds
     await addZoom(0, end, 'None', next + 1.5);
+    for (const [sec, w] of [[0, zw(2160)], [end, zw(2376)]]) console.log('key', sec, await key(sec, w));
     await addZoom(next, back, undefined, next + 1.5);
-    for (const [sec, w] of [[0, 2160], [end, 2376], [next, 2376], [back, 2160]]) console.log('key', sec, await key(sec, w));
-    for (const sec of [0, end, next, back]) console.log('read back', sec, await key(sec));
+    for (const [sec, w] of [[next, zw(2376)], [back, zw(2160)]]) console.log('key', sec, await key(sec, w));
   },
   // the punch in and out (finish-reel step 6b): a three-frame snap to tight at <at> and back to full frame at <out>, each a Zoom
   // and pan 0.1s long (Descript's shortest) from one width to the other, held between; 2484 is 115 percent of 2160, right for
   // footage shot close (259, 11 Oct 2026, read 100, 115, 115, 100 with zoomat). Never unzooms, so it runs after zoomhook,
   // once per TIGHT row: node descript.mjs punch <at> <out> [width]
-  async punch(at, out, w = '2484') {
+  async punch(at, out, w = String(zw(2484))) {
     at = Math.round(+at * 10) / 10; out = Math.round(+out * 10) / 10;
     const a2 = Math.round((at + 0.1) * 10) / 10, o2 = Math.round((out + 0.1) * 10) / 10;
     if (out - at < 0.5) { console.log('row too short to punch'); return; }
@@ -677,8 +1047,23 @@ const commands = {
     // be selected, and had to be deleted from the Animation list (11 Oct 2026)
     await addZoom(at, a2, 'None', a2 + 0.3);
     await addZoom(out, o2, 'None', o2 + 0.3);
-    for (const [sec, ww] of [[at, 2160], [a2, +w], [out, +w], [o2, 2160]]) console.log('key', sec, await key(sec, ww));
+    for (const [sec, ww] of [[at, zw(2160)], [a2, +w], [out, +w], [o2, zw(2160)]]) console.log('key', sec, await key(sec, ww));
     for (const sec of [at, a2, out, o2]) console.log('read back', sec, await key(sec));
+  },
+  // a slow push in on a line other than the hook, the zoomhook move at any time (302, where row 5 says "the slow zoom in"):
+  // 100% at <from> to <w> at <to> with no easing, held 0.2s (two zooms' diamonds on one moment cannot both be set, the reason
+  // zoomhook keeps 0.2s between them), then back to full frame over 0.1s. Never unzooms, so it runs after zoomhook, and every
+  // time up to 0.5s past <to> sits inside one paragraph clip, a quarter second clear of its edges: node descript.mjs push <from> <to> [width] [hold]
+  // [hold] holds longer than 0.2s, where the line ends on a clip edge and the way back has to wait a quarter second past it
+  async push(from, to, w = String(zw(2376)), holdFor = '0.2') {
+    from = Math.round(+from * 10) / 10; to = Math.round(+to * 10) / 10;
+    const hold = Math.round((to + +holdFor) * 10) / 10, back = Math.round((hold + 0.1) * 10) / 10;
+    if (to - from < 1) { console.log('too short to push'); return; }
+    // each zoom's diamonds are set straight after it goes on, as in zoomhook; zoomat is the proof
+    await addZoom(from, to, 'None', back + 0.2);
+    for (const [sec, ww] of [[from, zw(2160)], [to, +w]]) console.log('key', sec, await key(sec, ww));
+    await addZoom(hold, back, 'None', back + 0.2);
+    for (const [sec, ww] of [[hold, +w], [back, zw(2160)]]) console.log('key', sec, await key(sec, ww));
   },
   // one 0.1s zoom step from <fromW> to <toW> at <sec>, added from just after it: node descript.mjs zoomstep <sec> <fromW> <toW>;
   // the way a punch's in or out is redone alone. Keep <sec> clear of a paragraph clip's edge by a quarter second or more,
@@ -686,11 +1071,13 @@ const commands = {
   async zoomstep(sec, fromW, toW) {
     sec = Math.round(+sec * 10) / 10; const s2 = Math.round((sec + 0.1) * 10) / 10;
     await addZoom(sec, s2, 'None', s2 + 0.3);
-    for (const [t, ww] of [[sec, +fromW], [s2, +toW]]) console.log('key', t, await key(t, ww));
+    // widths are written for 2160 like every position here and scaled by DESCRIPT_FRAME_W; unscaled, 2484 on Liv's 1080 by
+    // 1920 IMG_6091 set 230 percent and its click edited the hook's first diamond (20 Nov 2026)
+    for (const [t, ww] of [[sec, s(+fromW)], [s2, s(+toW)]]) console.log('key', t, await key(t, ww));
   },
   // set one zoom keyframe's width, centred, or read it with no width: node descript.mjs zkey <sec> [width]; the repair when a
   // punch or zoomhook run stops partway and leaves a diamond at Descript's default of about 140 percent off centre
-  async zkey(sec, w) { await fit(); await selectScript(); console.log('key', +sec, await key(+sec, w === undefined ? undefined : +w)); },
+  async zkey(sec, w) { await fit(); await selectScript(); console.log('key', +sec, await key(+sec, w === undefined ? undefined : s(+w))); },
   // a Click Match at 50% on each card's first frame: node descript.mjs clicks <cardId> [<cardId> ...]
   async clicks(...cards) {
     for (const card of cards) {
@@ -722,21 +1109,27 @@ const commands = {
     if (key) { await p.evaluate(k => document.querySelector(`[data-block=true][data-block-key="${k}"]`)?.scrollIntoView({ block: 'center' }), key); await wait(800); }
     // scroll once, then measure without scrolling again, or the drag lands mid-scroll on the next paragraph (258)
     const find = scroll => p.evaluate(([w, scroll, key]) => {
-      const blk = [...document.querySelectorAll('[aria-label="Project Transcript"] [data-block=true]')].find(b => (!key || b.dataset.blockKey === key) && b.innerText.includes(w));
+      const blk = [...document.querySelectorAll('[aria-label="Project Transcript"] [data-block=true]')].find(b => (!key || b.dataset.blockKey === key) && new RegExp('(^|[^A-Za-z0-9\'])' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9\'])').test(b.innerText));
       if (!blk) return null;
       if (scroll) blk.scrollIntoView({ block: 'center' });
-      for (const s of blk.querySelectorAll('[data-text=true]')) { const n = s.firstChild, i = n?.textContent.indexOf(w) ?? -1; if (i >= 0) {
+      // a word is matched whole, so "is" is never found inside "this" or "his" (336, 23 Nov 2026, "which is" to "which is great")
+      const at = (t) => { if (!t) return -1; const m = new RegExp('(^|[^A-Za-z0-9\'])' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9\'])').exec(t); return m ? m.index + m[1].length : -1; };
+      for (const s of blk.querySelectorAll('[data-text=true]')) { const n = s.firstChild, i = at(n?.textContent); if (i >= 0) {
         const rg = document.createRange(); rg.setStart(n, i); rg.setEnd(n, i + w.length); const r = rg.getBoundingClientRect();
-        return { x1: r.x + 1, x2: r.x + r.width - 1, y: r.y + r.height / 2 }; } }
+        const f = blk.querySelector('[data-text=true]').getBoundingClientRect();
+        return { x1: r.x + 1, x2: r.x + r.width - 1, y: r.y + r.height / 2, fx: f.x, fy: f.y + f.height / 2 }; } }
     }, [from, scroll, key]);
     if (!(await find(true))) { console.log(`"${from}" not in the transcript`); return; }
     await wait(1200); let r = await find(false);
     // a selection left from an earlier try keeps its floating toolbar over the line below it, where the drag then lands (258);
     // a plain click on transcript text puts the caret there, which clears the toolbar and edits nothing; the point is checked
-    // to be transcript text, never the toolbar, whose Correct and Regenerate buttons a click must not reach
-    const free = await p.evaluate(({ x, y }) => { for (const [dx, dy] of [[2, 0], [2, -32], [2, -64], [2, 32]]) { const e = document.elementFromPoint(x + dx, y + dy); if (e && e.closest('[aria-label="Project Transcript"] [data-block=true]') && !e.closest('button')) return { x: x + dx, y: y + dy }; } return null; }, { x: r.x1, y: r.y });
+    // to be transcript text, never the toolbar, whose Correct and Regenerate buttons a click must not reach. The click goes at the
+    // paragraph's first word, not the phrase: the caret's word is split into a span of its own, so a phrase clicked on is no
+    // longer found whole (312, 6 Nov 2026, "Claude MD" to "CLAUDE.md")
+    const free = await p.evaluate(({ x, y }) => { for (const [dx, dy] of [[2, 0], [2, -32], [2, -64], [2, 32]]) { const e = document.elementFromPoint(x + dx, y + dy); if (e && e.closest('[aria-label="Project Transcript"] [data-block=true]') && !e.closest('button')) return { x: x + dx, y: y + dy }; } return null; }, { x: r.fx, y: r.fy });
     if (!free) { console.log('the transcript is covered where the word sits; reload the page and run again'); return; }
     await p.mouse.click(free.x, free.y); await wait(800); r = await find(false);
+    if (!r) { console.log(`"${from}" not found whole after the click; correct it a word at a time`); return; }
     await p.mouse.move(r.x1, r.y); await p.mouse.down(); await p.mouse.move(r.x2, r.y, { steps: 8 }); await p.mouse.up(); await wait(1200);
     const sel = await p.evaluate(() => window.getSelection().toString());
     if (sel.trim() !== from) { console.log('selected', JSON.stringify(sel), 'not', from); return; }
@@ -773,7 +1166,7 @@ const commands = {
     for (const t of ts) {
       await fit(); await seek(+t); await selectScript(); await panel('Properties'); await wait(500);
       const w = +(await readField('W'));
-      console.log(t, 'W', w, `${Math.round(w / 21.6)}%`, 'at', (await timecode()).now);
+      console.log(t, 'W', w, `${Math.round(w / (FW / 100))}%`, 'at', (await timecode()).now);
     }
   },
   // the closing check: gaps, duration, transcript against the script rows, then frames
